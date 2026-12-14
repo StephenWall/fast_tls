@@ -566,6 +566,67 @@ static int ssl_sni_callback(const SSL *s, int *foo, void *data) {
 #define COMPRESSION_NONE 0x100000
 #define OVERRIDE_CERT_PURPOSE 0x200000
 
+static int parse_ssl_options(const char *options, unsigned int command,
+                             SSL_CTX *ctx, SSL *ssl, char **err_str)
+{
+    SSL_CONF_CTX *cctx = SSL_CONF_CTX_new();
+    if (cctx == NULL) {
+        *err_str = "SSL_CONF_CTX_new failed";
+        return 0;
+    }
+    char *oc = (options)?strdup(options):NULL;
+    char *ocptr = oc;
+    char *strtok_buf;
+    int ret= 1;
+
+    if (ctx) SSL_CONF_CTX_set_ssl_ctx(cctx, ctx);
+    if (ssl) SSL_CONF_CTX_set_ssl(cctx, ssl);
+
+    if (command == SET_CERTIFICATE_FILE_ACCEPT) {
+        SSL_CONF_CTX_set_flags(cctx, SSL_CONF_FLAG_SERVER);
+    } else {
+        SSL_CONF_CTX_set_flags(cctx, SSL_CONF_FLAG_CLIENT);
+    }
+    SSL_CONF_CTX_set_flags(cctx, SSL_CONF_FLAG_FILE |
+                           SSL_CONF_FLAG_CERTIFICATE | SSL_CONF_FLAG_SHOW_ERRORS);
+
+
+    while ((oc = strtok_r( oc, "|", &strtok_buf )) != NULL) {
+        // parse command and param from line
+        char *cmd = oc;
+        while (*cmd && isspace(*cmd)) cmd++;
+        char *param = cmd;
+        while (*param && !isspace(*param)) param++;
+        if (*param) {
+            *param = '\0';
+            param++;
+        }
+        while (*param && isspace(*param)) param++;
+
+        if (SSL_CONF_cmd(cctx, cmd, param) <= 0) {
+            syslog(LOG_ERR, "SSL_CONF_cmd(ctx): failed on \'%s %s'", cmd, param);
+            SSL_CONF_CTX_free(cctx);
+            SSL_CTX_free(ctx);
+            if (ocptr) free(ocptr);
+            *err_str = "SSL_CONF_CTX_cmd(ctx) failed";
+            ret = 0;
+            break;
+        }
+        oc = NULL;
+    }
+    if (ret) {
+        int fin_err= ( SSL_CONF_CTX_finish( cctx ) == 0 );
+        SSL_CONF_CTX_free(cctx);
+        if (fin_err) {
+            SSL_CTX_free(ctx);
+            *err_str = "SSL_CONF_CTX_finish failed";
+            ret = 0;
+        }
+    }
+    if (ocptr) free(ocptr);
+    return ret;
+}
+
 static ERL_NIF_TERM ssl_error(ErlNifEnv *env, const char *errstr) {
     size_t rlen;
     ErlNifBinary err;
@@ -720,7 +781,7 @@ static char *create_ssl_for_cert(char *cert_file, state_t *state) {
     size_t key_size =
             strlen(cert_file) + strlen(key_file) + strlen(ciphers) + 8 + 8 +
             dh_size * 2 + strlen(dh_file) + strlen(ca_file) +
-	    strlen(ssl_conf) + 1;
+            strlen(ssl_conf) + 1;
     char *key = enif_alloc(key_size);
 
     if (!dh_hex || !key) {
