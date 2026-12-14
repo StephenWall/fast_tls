@@ -56,6 +56,7 @@ typedef struct {
     size_t dh_size;
     char *dh_file;
     char *ca_file;
+    char *ssl_conf;
     long options;
     char *sni_error;
     long command;
@@ -593,7 +594,7 @@ static ERL_NIF_TERM ssl_error(ErlNifEnv *env, const char *errstr) {
 static SSL_CTX *create_new_ctx(char *cert_file, char *key_file,
                                char *ciphers, unsigned char *dh, size_t dh_size,
                                char *dh_file, char *ca_file,
-                               unsigned int command,
+                               char *ssl_conf, unsigned int command,
                                unsigned long flags,
                                char **err_str) {
     long verifyopts;
@@ -673,6 +674,13 @@ static SSL_CTX *create_new_ctx(char *cert_file, char *key_file,
     SSL_CTX_set_info_callback(ctx, &ssl_info_callback);
 #endif
 
+    if (ssl_conf) {
+       if (!parse_ssl_options(ssl_conf, command, ctx, NULL, err_str)) {
+          SSL_CTX_free(ctx);
+          return NULL;
+       }
+    }
+
     *err_str = NULL;
     return ctx;
 }
@@ -700,6 +708,7 @@ static char *create_ssl_for_cert(char *cert_file, state_t *state) {
     size_t dh_size = state->dh_size;
     char *dh_file = state->dh_file;
     char *ca_file = state->ca_file;
+    char *ssl_conf = state->ssl_conf;
     long options = state->options;
     unsigned int command = state->command;
 
@@ -710,7 +719,8 @@ static char *create_ssl_for_cert(char *cert_file, state_t *state) {
     char *dh_hex = enif_alloc(dh_size * 2 + 1);
     size_t key_size =
             strlen(cert_file) + strlen(key_file) + strlen(ciphers) + 8 + 8 +
-            dh_size * 2 + strlen(dh_file) + strlen(ca_file) + 1;
+            dh_size * 2 + strlen(dh_file) + strlen(ca_file) +
+	    strlen(ssl_conf) + 1;
     char *key = enif_alloc(key_size);
 
     if (!dh_hex || !key) {
@@ -719,10 +729,10 @@ static char *create_ssl_for_cert(char *cert_file, state_t *state) {
         return "Memory allocation failed";
     }
 
-    sprintf(key, "%s%s%s%08lx%08x%s%s%s",
+    sprintf(key, "%s%s%s%08lx%08x%s%s%s%s",
             cert_file, key_file, ciphers,
             options, command, dh_file, ca_file,
-            hex_encode(dh_hex, dh, dh_size));
+            ssl_conf, hex_encode(dh_hex, dh, dh_size));
 
     enif_rwlock_rlock(certs_map_lock);
 
@@ -733,13 +743,15 @@ static char *create_ssl_for_cert(char *cert_file, state_t *state) {
     if (dh_size == 0) dh = NULL;
     if (strlen(dh_file) == 0) dh_file = NULL;
     if (strlen(ca_file) == 0) ca_file = NULL;
+    if (strlen(ssl_conf) == 0) ssl_conf = NULL;
 
     if (info == NULL) {
         enif_rwlock_runlock(certs_map_lock);
 
         enif_rwlock_rwlock(certs_map_lock);
         SSL_CTX *ctx = create_new_ctx(cert_file, key_file, ciphers, dh, dh_size,
-                                      dh_file, ca_file, command,options & OVERRIDE_CERT_PURPOSE, &ret);
+                                      dh_file, ca_file, ssl_conf,
+                                      command, options & OVERRIDE_CERT_PURPOSE, &ret);
         if (ret == NULL) {
             new_info = enif_alloc(sizeof(cert_info_t));
             if (new_info) {
@@ -783,6 +795,7 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
     ErlNifBinary dh_bin;
     ErlNifBinary dhfile_bin;
     ErlNifBinary cafile_bin;
+    ErlNifBinary sslconf_bin;
     ErlNifBinary sni_bin;
     ErlNifBinary alpn_bin;
     long options = 0L;
@@ -792,7 +805,7 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
 
     ERR_clear_error();
 
-    if (argc != 10)
+    if (argc != 12)
         return enif_make_badarg(env);
 
     if (!enif_get_uint(env, argv[0], &flags))
@@ -811,9 +824,11 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
         return enif_make_badarg(env);
     if (!enif_inspect_iolist_as_binary(env, argv[7], &cafile_bin))
         return enif_make_badarg(env);
-    if (!enif_inspect_iolist_as_binary(env, argv[8], &sni_bin))
+    if (!enif_inspect_iolist_as_binary(env, argv[8], &sslconf_bin))
         return enif_make_badarg(env);
-    if (!enif_inspect_iolist_as_binary(env, argv[9], &alpn_bin))
+    if (!enif_inspect_iolist_as_binary(env, argv[9], &sni_bin))
+        return enif_make_badarg(env);
+    if (!enif_inspect_iolist_as_binary(env, argv[10], &alpn_bin))
         return enif_make_badarg(env);
 
     command = flags & 0xffff;
@@ -846,6 +861,7 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
                                   dh_bin.size + 1 +
                                   dhfile_bin.size + 1 +
                                   cafile_bin.size + 1 +
+                                  sslconf_bin.size + 1 +
                                   sni_bin.size + 1);
     if (!state->cert_file) {
         enif_release_resource(state);
@@ -856,7 +872,8 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
     state->dh = (unsigned char*)(state->ciphers + ciphers_bin.size + 1);
     state->dh_file = (char*)(state->dh + dh_bin.size + 1);
     state->ca_file = state->dh_file + dhfile_bin.size + 1;
-    sni = state->ca_file + cafile_bin.size + 1;
+    state->ssl_conf = state->ca_file + cafile_bin.size + 1;
+    sni = state->ssl_conf + sslconf_bin.size + 1;
     state->options = options | (flags & OVERRIDE_CERT_PURPOSE);
     state->command = command;
 
@@ -873,6 +890,8 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
     state->dh_file[dhfile_bin.size] = 0;
     memcpy(state->ca_file, cafile_bin.data, cafile_bin.size);
     state->ca_file[cafile_bin.size] = 0;
+    memcpy(state->ssl_conf, sslconf_bin.data, sslconf_bin.size);
+    state->ssl_conf[sslconf_bin.size] = 0;
     memcpy(sni, sni_bin.data, sni_bin.size);
     sni[sni_bin.size] = 0;
 
@@ -926,6 +945,14 @@ static ERL_NIF_TERM open_nif(ErlNifEnv *env, int argc,
 #ifdef SSL_OP_NO_RENEGOTIATION
     SSL_set_options(state->ssl, SSL_OP_NO_RENEGOTIATION);
 #endif
+
+    if (sslconf_bin.size != 0) {
+        char *err_str=NULL;
+        if (!parse_ssl_options(state->ssl_conf, command, NULL, state->ssl, &err_str)) {
+            enif_release_resource(state);
+            return ssl_error(env, err_str);
+        }
+    }
 
     ERL_NIF_TERM result = enif_make_resource(env, state);
     enif_release_resource(state);
@@ -1640,7 +1667,7 @@ clean:
 
 static ErlNifFunc nif_funcs[] =
         {
-                {"open_nif",                  10, open_nif},
+                {"open_nif",                  11, open_nif},
                 {"loop_nif",                  4,  loop_nif},
                 {"get_verify_result_nif",     1,  get_verify_result_nif},
                 {"get_peer_certificate_nif",  1,  get_peer_certificate_nif},
